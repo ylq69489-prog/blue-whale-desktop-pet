@@ -146,14 +146,15 @@ class QuizActivity : Activity() {
         updateScore()
         emotionText.text = "？"
         emotionText.setTextColor(Color.rgb(240, 160, 40))
-        bubbleText.text = if (first) "抢答开始啦，听好题目哦！" else "下一题来啦！"
+        bubbleText.text = if (first) "知识抢答开始啦！" else "下一题来啦！"
         questionText.text = "第 ${index + 1} 题：${q.question}"
         optionContainer.removeAllViews()
         q.options.forEachIndexed { i, option ->
             optionContainer.addView(optionButton("${'A' + i}. $option") { onAnswer(i) })
         }
+        petImage.setImageResource(R.drawable.pet_wave)
         bouncePet()
-        if (voiceEnabled) voice?.speak(q.question)
+        if (first && voiceEnabled) voice?.play(R.raw.voice_quiz)
     }
 
     private fun onAnswer(chosen: Int) {
@@ -172,6 +173,7 @@ class QuizActivity : Activity() {
             } else {
                 "答对啦！+$gained 分！"
             }
+            petImage.setImageResource(R.drawable.pet_happy)
             celebratePet()
         } else {
             streak = 0
@@ -179,10 +181,11 @@ class QuizActivity : Activity() {
             emotionText.text = "！"
             emotionText.setTextColor(Color.rgb(230, 90, 90))
             bubbleText.text = "答错啦，正确答案是 ${'A' + q.correctIndex}. ${q.options[q.correctIndex]}，扣 5 分，下一题加油！"
+            petImage.setImageResource(R.drawable.pet_surprised)
             shakePet()
         }
         updateScore()
-        if (voiceEnabled) voice?.speak(bubbleText.text.toString())
+        if (voiceEnabled) voice?.play(if (correct) R.raw.voice_correct else R.raw.voice_wrong)
         handler.postDelayed({
             index++
             if (index >= questions.size) finishGame() else showQuestion()
@@ -202,8 +205,9 @@ class QuizActivity : Activity() {
             if (isRecord) " 新纪录，太棒啦！" else " 最高纪录是 $best 分，再来一局挑战一下吧！"
         optionContainer.removeAllViews()
         updateScore()
+        petImage.setImageResource(R.drawable.pet_happy)
         celebratePet()
-        if (voiceEnabled) voice?.speak(bubbleText.text.toString())
+        if (voiceEnabled) voice?.play(R.raw.voice_happy)
     }
 
     private fun updateScore() {
