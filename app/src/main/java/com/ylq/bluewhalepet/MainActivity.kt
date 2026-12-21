@@ -77,6 +77,7 @@ class MainActivity : Activity() {
 
         root.addView(primaryButton("1. 允许悬浮窗") { requestOverlayPermission() })
         root.addView(primaryButton("2. 启动桌宠") { startPet(PetService.ACTION_START) })
+        root.addView(primaryButton("让她抱走一个软件") { startPet(PetService.ACTION_CARRY) })
         root.addView(primaryButton("开始知识抢答") {
             startActivity(Intent(this, QuizActivity::class.java))
         })
@@ -87,7 +88,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(Switch(this).apply {
-            text = "语音播报（她会把气泡读出来）"
+            text = "可爱女声（她说话时会出声）"
             textSize = 16f
             setTextColor(Color.rgb(35, 63, 105))
             isChecked = prefs.getBoolean(PetService.KEY_VOICE_ENABLED, true)
@@ -96,7 +97,7 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean(PetService.KEY_VOICE_ENABLED, checked).apply()
                 Toast.makeText(
                     this@MainActivity,
-                    if (checked) "语音播报已开启，重新启动桌宠后生效" else "语音播报已关闭，重新启动桌宠后生效",
+                    if (checked) "可爱女声已开启，重新启动桌宠后生效" else "可爱女声已关闭，重新启动桌宠后生效",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -149,7 +150,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(-1, -2))
 
         root.addView(TextView(this).apply {
-            text = "玩法：拖动她可以换位置；点一下会蹦跳说话，戳太多次她会生气；连点两下会转圈；长按打开设置。平时她会呼吸浮动、眨眼、散步冒泡，久了还会打瞌睡。点「语音叫她」后可以说：小肥鱼、跳舞、睡觉、抢答。"
+            text = "玩法：她有眨眼、开心、惊讶、生气、睡觉、挥手、走路等很多表情动作。拖动她可以换位置；点一下她会开心说话，戳太多次会生气；连点两下跳舞；长按打开设置。她还会自己抱走一个软件的图标跑到屏幕另一边放下，点那个图标就能打开对应软件。点「语音叫她」后可以说：小肥鱼、跳舞、睡觉、抢答、抱走软件。"
             textSize = 15f
             setTextColor(Color.rgb(92, 116, 145))
             setLineSpacing(0f, 1.25f)
@@ -232,7 +233,7 @@ class MainActivity : Activity() {
             override fun onReadyForSpeech(params: Bundle?) {
                 Toast.makeText(
                     this@MainActivity,
-                    "我在听，说：小肥鱼 / 跳舞 / 睡觉 / 抢答",
+                    "我在听，说：小肥鱼 / 跳舞 / 睡觉 / 抢答 / 抱走软件",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -275,6 +276,9 @@ class MainActivity : Activity() {
             heard.contains("抢答") || heard.contains("答题") || heard.contains("知识") -> {
                 Toast.makeText(this, "好，开始知识抢答！", Toast.LENGTH_SHORT).show()
                 startActivity(Intent(this, QuizActivity::class.java))
+            }
+            heard.contains("抱走") || heard.contains("软件") || heard.contains("抱") -> {
+                startPet(PetService.ACTION_CARRY)
             }
             heard.contains("跳舞") || heard.contains("转圈") || heard.contains("舞蹈") -> {
                 startPet(PetService.ACTION_DANCE)
