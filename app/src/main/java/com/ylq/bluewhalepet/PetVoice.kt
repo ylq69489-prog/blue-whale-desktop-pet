@@ -1,57 +1,38 @@
 package com.ylq.bluewhalepet
 
 import android.content.Context
-import android.speech.tts.TextToSpeech
-import java.util.Locale
+import android.media.MediaPlayer
 
-/** Small wrapper around Android TTS. Silently no-ops when TTS is unavailable. */
+/**
+ * Plays the bundled cute female Mandarin voice clips (res/raw/voice_*.mp3).
+ * Replaces system TTS, whose voice the user disliked. Silently no-ops on error.
+ */
 class PetVoice(context: Context) {
 
-    private var tts: TextToSpeech? = null
-    private var ready = false
-    private var pending: String? = null
+    private val appContext = context.applicationContext
+    private var player: MediaPlayer? = null
 
-    init {
+    fun play(resId: Int) {
         runCatching {
-            tts = TextToSpeech(context.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    val engine = tts
-                    if (engine != null) {
-                        val result = engine.setLanguage(Locale.SIMPLIFIED_CHINESE)
-                        if (result != TextToSpeech.LANG_MISSING_DATA &&
-                            result != TextToSpeech.LANG_NOT_SUPPORTED
-                        ) {
-                            engine.setPitch(1.25f)
-                            engine.setSpeechRate(1.05f)
-                            ready = true
-                            pending?.let { speak(it) }
-                            pending = null
-                        }
-                    }
+            player?.stop()
+            player?.release()
+            player = MediaPlayer.create(appContext, resId)?.apply {
+                setOnCompletionListener {
+                    it.release()
+                    if (player === it) player = null
                 }
+                start()
             }
         }
     }
 
-    fun speak(text: String) {
-        val clean = text.replace(Regex("[♥★☆♪～…]"), "").trim()
-        if (clean.isEmpty()) return
-        val engine = tts ?: return
-        if (!ready) {
-            pending = clean
-            return
-        }
+    fun stop() {
         runCatching {
-            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "xiaofeiyu")
+            player?.stop()
+            player?.release()
         }
+        player = null
     }
 
-    fun shutdown() {
-        runCatching {
-            tts?.stop()
-            tts?.shutdown()
-        }
-        tts = null
-        ready = false
-    }
+    fun shutdown() = stop()
 }
