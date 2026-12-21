@@ -1,5 +1,7 @@
 package com.ylq.bluewhalepet
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Notification
@@ -11,7 +13,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -21,6 +25,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -33,12 +38,19 @@ class PetService : Service() {
     private var overlayView: LinearLayout? = null
     private var petImage: ImageView? = null
     private var bubble: TextView? = null
+    private var emotion: TextView? = null
+    private var nameLabel: TextView? = null
     private var params: WindowManager.LayoutParams? = null
     private val handler = Handler(Looper.getMainLooper())
     private var bobAnimator: ObjectAnimator? = null
+    private var swayAnimator: ObjectAnimator? = null
+    private var voice: PetVoice? = null
+    private var voiceEnabled = true
     private var lastInteractionAt = System.currentTimeMillis()
     private var sleeping = false
     private var walking = false
+    private var recentPokes = 0
+    private var lastPokeAt = 0L
 
     private val phrases = listOf(
         "主人，今天也要开心哦～",
@@ -48,7 +60,8 @@ class PetService : Service() {
         "鲸鱼尾巴摇摇～",
         "你点我啦，好开心！",
         "记得喝水哦",
-        "陪你一起加油！"
+        "陪你一起加油！",
+        "小肥鱼来报到！"
     )
 
     private val idlePhrases = listOf(
@@ -56,7 +69,8 @@ class PetService : Service() {
         "今天的云像棉花糖",
         "偷偷看你一眼",
         "尾巴有点痒痒的",
-        "哼哼小曲～"
+        "哼哼小曲～",
+        "要不要来一局知识抢答？"
     )
 
     private val idleRunnable = object : Runnable {
@@ -73,6 +87,14 @@ class PetService : Service() {
         }
     }
 
+    private val blinkRunnable = object : Runnable {
+        override fun run() {
+            if (overlayView == null) return
+            if (!sleeping) blink()
+            handler.postDelayed(this, Random.nextLong(2_600, 5_200))
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -82,13 +104,36 @@ class PetService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        startAsForeground()
-        if (overlayView == null) {
-            showOverlay()
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_DANCE -> {
+                startAsForeground()
+                if (overlayView == null) showOverlay()
+                lastInteractionAt = System.currentTimeMillis()
+                wakeUp()
+                onDoubleTap()
+                showEmotion("★ ♥ ★", Color.rgb(240, 120, 160), 2_600)
+            }
+            ACTION_SLEEP -> {
+                startAsForeground()
+                if (overlayView == null) showOverlay()
+                fallAsleep()
+            }
+            ACTION_GREET -> {
+                startAsForeground()
+                if (overlayView == null) showOverlay()
+                lastInteractionAt = System.currentTimeMillis()
+                wakeUp()
+                showEmotion("！", Color.rgb(240, 160, 40), 1_800)
+                showBubble("主人叫我啦！小肥鱼在呢～", 3_000)
+            }
+            else -> {
+                startAsForeground()
+                if (overlayView == null) showOverlay()
+            }
         }
         return START_STICKY
     }
@@ -96,6 +141,9 @@ class PetService : Service() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         bobAnimator?.cancel()
+        swayAnimator?.cancel()
+        voice?.shutdown()
+        voice = null
         overlayView?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
@@ -107,6 +155,8 @@ class PetService : Service() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val sizeDp = prefs.getInt(KEY_PET_SIZE_DP, DEFAULT_SIZE_DP)
         val sizePx = dp(sizeDp)
+        voiceEnabled = prefs.getBoolean(KEY_VOICE_ENABLED, true)
+        if (voiceEnabled && voice == null) voice = PetVoice(this)
 
         bubble = TextView(this).apply {
             text = "我来啦！"
@@ -121,13 +171,57 @@ class PetService : Service() {
                 setStroke(dp(1), Color.rgb(140, 185, 230))
             }
             alpha = 0f
-            maxWidth = dp(190)
+            maxWidth = dp(200)
+        }
+
+        emotion = TextView(this).apply {
+            text = ""
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(240, 160, 40))
+            gravity = Gravity.CENTER
+            alpha = 0f
+            setShadowLayer(4f, 0f, 2f, Color.argb(120, 255, 255, 255))
         }
 
         petImage = ImageView(this).apply {
             setImageResource(R.drawable.pet)
             adjustViewBounds = true
-            contentDescription = "蓝鲸桌宠"
+            contentDescription = "小肥鱼桌宠"
+        }
+
+        nameLabel = TextView(this).apply {
+            text = "一只小肥鱼OvO"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(220, 74, 128, 190))
+            }
+            visibility = if (prefs.getBoolean(KEY_NAME_LABEL_ENABLED, true)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
+
+        val petFrame = FrameLayout(this).apply {
+            addView(
+                petImage,
+                FrameLayout.LayoutParams(sizePx, (sizePx * 1.04f).toInt(), Gravity.CENTER)
+            )
+            addView(
+                emotion,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                )
+            )
         }
 
         val root = LinearLayout(this).apply {
@@ -140,7 +234,20 @@ class PetService : Service() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 )
             )
-            addView(petImage, LinearLayout.LayoutParams(sizePx, (sizePx * 1.04f).toInt()))
+            addView(
+                petFrame,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(
+                nameLabel,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            )
         }
 
         val layoutParams = WindowManager.LayoutParams(
@@ -161,8 +268,11 @@ class PetService : Service() {
         attachTouch(root, layoutParams)
         windowManager.addView(root, layoutParams)
         startBobbing()
+        startSwaying()
+        showEmotion("★", Color.rgb(240, 180, 60), 2_000)
         showBubble("我来啦！点点我试试～", 3_200)
         handler.postDelayed(idleRunnable, 18_000)
+        handler.postDelayed(blinkRunnable, 2_800)
     }
 
     private fun attachTouch(root: View, layoutParams: WindowManager.LayoutParams) {
@@ -177,7 +287,7 @@ class PetService : Service() {
 
         val longPressRunnable = Runnable {
             longPressHandled = true
-            showBubble("打开设置啦", 1_600)
+            showBubble("打开设置啦", 1_600, speak = false)
             startActivity(
                 Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -235,23 +345,52 @@ class PetService : Service() {
     }
 
     private fun onTap() {
-        lastInteractionAt = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        lastInteractionAt = now
+        val wasSleeping = sleeping
         wakeUp()
+        recentPokes = if (now - lastPokeAt < 2_500) recentPokes + 1 else 1
+        lastPokeAt = now
+
         petImage?.let { image ->
+            image.animate().cancel()
             image.animate()
-                .scaleX(1.10f)
-                .scaleY(0.90f)
+                .scaleX(1.12f)
+                .scaleY(0.88f)
                 .setDuration(110)
                 .withEndAction {
                     image.animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(180)
+                        .scaleX(0.96f)
+                        .scaleY(1.06f)
+                        .setDuration(130)
+                        .withEndAction {
+                            image.animate().scaleX(1f).scaleY(1f).setDuration(160).start()
+                        }
                         .start()
                 }
                 .start()
         }
-        showBubble(phrases.random() + " ♥", 2_600)
+
+        when {
+            wasSleeping -> {
+                showEmotion("！", Color.rgb(240, 160, 40), 1_800)
+                showBubble("唔…被叫醒啦", 2_400)
+            }
+            recentPokes >= 5 -> {
+                recentPokes = 0
+                showEmotion("💢", Color.rgb(230, 90, 90), 2_200)
+                shakePet()
+                showBubble("别一直戳我啦，头晕晕的！", 2_600)
+            }
+            recentPokes == 3 -> {
+                showEmotion("？", Color.rgb(240, 160, 40), 1_800)
+                showBubble("怎么啦怎么啦？", 2_200)
+            }
+            else -> {
+                showEmotion(listOf("★", "♥", "★ ♥").random(), Color.rgb(240, 120, 160), 1_800)
+                showBubble(phrases.random(), 2_600)
+            }
+        }
     }
 
     private fun onDoubleTap() {
@@ -264,7 +403,30 @@ class PetService : Service() {
                 start()
             }
         }
+        showEmotion("★ ♥ ★", Color.rgb(240, 120, 160), 2_400)
         showBubble("转圈圈！晕乎乎的～", 2_600)
+    }
+
+    private fun blink() {
+        val image = petImage ?: return
+        image.animate().scaleY(0.94f).setDuration(80)
+            .withEndAction {
+                image.animate().scaleY(1f).setDuration(120).start()
+            }
+            .start()
+    }
+
+    private fun shakePet() {
+        val image = petImage ?: return
+        image.animate().rotation(-7f).setDuration(90)
+            .withEndAction {
+                image.animate().rotation(7f).setDuration(90)
+                    .withEndAction {
+                        image.animate().rotation(0f).setDuration(90).start()
+                    }
+                    .start()
+            }
+            .start()
     }
 
     private fun startBobbing() {
@@ -272,6 +434,17 @@ class PetService : Service() {
         bobAnimator = ObjectAnimator.ofFloat(image, View.TRANSLATION_Y, 0f, -dp(7).toFloat(), 0f).apply {
             duration = 2_200
             repeatCount = ValueAnimator.INFINITE
+            interpolator = AccelerateDecelerateInterpolator()
+            start()
+        }
+    }
+
+    private fun startSwaying() {
+        val image = petImage ?: return
+        swayAnimator = ObjectAnimator.ofFloat(image, View.TRANSLATION_X, -dp(3).toFloat(), dp(3).toFloat()).apply {
+            duration = 2_800
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
             interpolator = AccelerateDecelerateInterpolator()
             start()
         }
@@ -297,8 +470,8 @@ class PetService : Service() {
                 layoutParams.x = animation.animatedValue as Int
                 runCatching { windowManager.updateViewLayout(root, layoutParams) }
             }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
                     walking = false
                     image.scaleX = 1f
                 }
@@ -315,6 +488,7 @@ class PetService : Service() {
             ?.scaleY(0.96f)
             ?.setDuration(500)
             ?.start()
+        showEmotion("Zzz", Color.rgb(120, 150, 200), 4_000)
         showBubble("Zzz… 先眯一会儿", 4_000)
     }
 
@@ -329,14 +503,39 @@ class PetService : Service() {
             ?.start()
     }
 
-    private fun showBubble(message: String, durationMs: Long) {
+    private fun showEmotion(symbol: String, color: Int, durationMs: Long) {
+        val view = emotion ?: return
+        view.text = symbol
+        view.setTextColor(color)
+        view.animate().cancel()
+        view.scaleX = 0.6f
+        view.scaleY = 0.6f
+        view.animate().alpha(1f).scaleX(1.15f).scaleY(1.15f).setDuration(200)
+            .withEndAction {
+                view.animate().scaleX(1f).scaleY(1f).setDuration(150).start()
+            }
+            .start()
+        handler.postDelayed({
+            if (view.text == symbol) {
+                view.animate().alpha(0f).setDuration(350).start()
+            }
+        }, durationMs)
+    }
+
+    private fun showBubble(message: String, durationMs: Long, speak: Boolean = true) {
         val view = bubble ?: return
         view.text = message
         view.animate().cancel()
         view.animate().alpha(1f).setDuration(180).start()
         handler.postDelayed({
-            view.animate().alpha(0f).setDuration(350).start()
+            if (view.text == message) {
+                view.animate().alpha(0f).setDuration(350).start()
+            }
         }, durationMs)
+        if (speak && voiceEnabled) {
+            if (voice == null) voice = PetVoice(this)
+            voice?.speak(message)
+        }
     }
 
     private fun clampX(x: Int): Int {
@@ -346,7 +545,7 @@ class PetService : Service() {
 
     private fun clampY(y: Int): Int {
         val height = resources.displayMetrics.heightPixels
-        return y.coerceIn(0, (height - dp(150)).coerceAtLeast(0))
+        return y.coerceIn(0, (height - dp(170)).coerceAtLeast(0))
     }
 
     private fun createNotificationChannel() {
@@ -354,7 +553,7 @@ class PetService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "蓝鲸桌宠",
+            "小肥鱼桌宠",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "桌宠运行状态"
@@ -384,14 +583,14 @@ class PetService : Service() {
         }
 
         val notification = builder
-            .setContentTitle("蓝鲸桌宠正在陪你")
+            .setContentTitle("小肥鱼正在陪你")
             .setContentText("点这里打开设置，或让她先休息")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(
                 Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel,
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
                     "关闭桌宠",
                     stopIntent
                 ).build()
@@ -414,8 +613,13 @@ class PetService : Service() {
     companion object {
         const val ACTION_START = "com.ylq.bluewhalepet.START"
         const val ACTION_STOP = "com.ylq.bluewhalepet.STOP"
+        const val ACTION_DANCE = "com.ylq.bluewhalepet.DANCE"
+        const val ACTION_SLEEP = "com.ylq.bluewhalepet.SLEEP"
+        const val ACTION_GREET = "com.ylq.bluewhalepet.GREET"
         const val PREFS_NAME = "blue_whale_pet"
         const val KEY_PET_SIZE_DP = "pet_size_dp"
+        const val KEY_VOICE_ENABLED = "voice_enabled"
+        const val KEY_NAME_LABEL_ENABLED = "name_label_enabled"
         const val DEFAULT_SIZE_DP = 140
         private const val CHANNEL_ID = "blue_whale_pet"
         private const val NOTIFICATION_ID = 2001
