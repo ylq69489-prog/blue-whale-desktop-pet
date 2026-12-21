@@ -1,0 +1,11 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+app/src/main/res/drawable-nodpi/pet.png
+app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
