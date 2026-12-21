@@ -10,6 +10,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -29,14 +31,20 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.abs
+import kotlin.math.sin
 import kotlin.random.Random
 
 class PetService : Service() {
 
+    private enum class State { IDLE, BLINK, HAPPY, SURPRISED, ANGRY, SLEEPY, WAVE, WALK, CARRY, DANCE }
+
     private lateinit var windowManager: WindowManager
     private var overlayView: LinearLayout? = null
+    private var petFrame: FrameLayout? = null
     private var petImage: ImageView? = null
+    private var carriedIcon: ImageView? = null
     private var bubble: TextView? = null
     private var emotion: TextView? = null
     private var nameLabel: TextView? = null
@@ -44,24 +52,29 @@ class PetService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var bobAnimator: ObjectAnimator? = null
     private var swayAnimator: ObjectAnimator? = null
+    private var moveAnimator: ValueAnimator? = null
     private var voice: PetVoice? = null
     private var voiceEnabled = true
+    private var state = State.IDLE
+    private var revertRunnable: Runnable? = null
+    private var danceToken = 0
     private var lastInteractionAt = System.currentTimeMillis()
     private var sleeping = false
     private var walking = false
+    private var carrying = false
+    private var carriedPackage: String? = null
+    private var droppedView: ImageView? = null
+    private var droppedPackage: String? = null
     private var recentPokes = 0
     private var lastPokeAt = 0L
+    private var petSizePx = 0
 
-    private val phrases = listOf(
-        "主人，今天也要开心哦～",
-        "摸摸头，充电完成！",
-        "我在看着你工作呢",
-        "要不要休息一下？",
-        "鲸鱼尾巴摇摇～",
-        "你点我啦，好开心！",
-        "记得喝水哦",
-        "陪你一起加油！",
-        "小肥鱼来报到！"
+    // Bubble line paired with the matching cute-voice clip.
+    private val tapLines = listOf(
+        "嘿嘿，摸摸头，充电完成！" to R.raw.voice_tap,
+        "好开心呀！" to R.raw.voice_happy,
+        "主人，今天也要开心哦～" to R.raw.voice_hello,
+        "我在看着你呢，陪你一起加油！" to R.raw.voice_wave
     )
 
     private val idlePhrases = listOf(
@@ -77,11 +90,24 @@ class PetService : Service() {
         override fun run() {
             if (overlayView == null) return
             val idleFor = System.currentTimeMillis() - lastInteractionAt
-            if (idleFor > 90_000 && !sleeping) {
+            if (idleFor > 90_000 && !sleeping && !carrying) {
                 fallAsleep()
-            } else if (!sleeping && Random.nextFloat() < 0.55f) {
-                showBubble(idlePhrases.random(), 2_800)
-                walkALittle()
+            } else if (!sleeping && !carrying && !walking) {
+                when (Random.nextFloat()) {
+                    in 0f..0.18f -> {
+                        setSprite(R.drawable.pet_wave, State.WAVE, 2_200)
+                        showBubble("主人，记得喝水哦～", 3_000, R.raw.voice_water)
+                    }
+                    in 0.18f..0.30f -> {
+                        setSprite(R.drawable.pet_surprised, State.SURPRISED, 1_600)
+                        showEmotion("！", Color.rgb(240, 160, 40), 1_600)
+                        showBubble("哇！吓我一跳！", 2_200, R.raw.voice_surprised)
+                    }
+                    else -> {
+                        showBubble(idlePhrases.random(), 2_800)
+                        walkALittle()
+                    }
+                }
             }
             handler.postDelayed(this, Random.nextLong(18_000, 32_000))
         }
@@ -90,8 +116,20 @@ class PetService : Service() {
     private val blinkRunnable = object : Runnable {
         override fun run() {
             if (overlayView == null) return
-            if (!sleeping) blink()
-            handler.postDelayed(this, Random.nextLong(2_600, 5_200))
+            if (!sleeping && state == State.IDLE) {
+                setSprite(R.drawable.pet_blink, State.BLINK, 160)
+            }
+            handler.postDelayed(this, Random.nextLong(2_500, 4_500))
+        }
+    }
+
+    private val carryRunnable = object : Runnable {
+        override fun run() {
+            if (overlayView == null) return
+            if (!sleeping && !carrying && !walking && state == State.IDLE) {
+                carryAwayApp()
+            }
+            handler.postDelayed(this, Random.nextLong(60_000, 120_000))
         }
     }
 
@@ -110,53 +148,58 @@ class PetService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_DANCE -> {
-                startAsForeground()
-                if (overlayView == null) showOverlay()
+                ensureOverlay()
                 lastInteractionAt = System.currentTimeMillis()
                 wakeUp()
-                onDoubleTap()
-                showEmotion("★ ♥ ★", Color.rgb(240, 120, 160), 2_600)
+                dance()
             }
             ACTION_SLEEP -> {
-                startAsForeground()
-                if (overlayView == null) showOverlay()
+                ensureOverlay()
                 fallAsleep()
             }
             ACTION_GREET -> {
-                startAsForeground()
-                if (overlayView == null) showOverlay()
+                ensureOverlay()
                 lastInteractionAt = System.currentTimeMillis()
                 wakeUp()
-                showEmotion("！", Color.rgb(240, 160, 40), 1_800)
-                showBubble("主人叫我啦！小肥鱼在呢～", 3_000)
+                setSprite(R.drawable.pet_wave, State.WAVE, 2_400)
+                showEmotion("★", Color.rgb(240, 180, 60), 1_800)
+                showBubble("主人，我在这里哦～", 3_000, R.raw.voice_wave)
             }
-            else -> {
-                startAsForeground()
-                if (overlayView == null) showOverlay()
+            ACTION_CARRY -> {
+                ensureOverlay()
+                lastInteractionAt = System.currentTimeMillis()
+                wakeUp()
+                handler.postDelayed({ carryAwayApp() }, 350)
             }
+            else -> ensureOverlay()
         }
         return START_STICKY
+    }
+
+    private fun ensureOverlay() {
+        startAsForeground()
+        if (overlayView == null) showOverlay()
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         bobAnimator?.cancel()
         swayAnimator?.cancel()
+        moveAnimator?.cancel()
         voice?.shutdown()
         voice = null
-        overlayView?.let { view ->
-            runCatching { windowManager.removeView(view) }
-        }
+        overlayView?.let { runCatching { windowManager.removeView(it) } }
         overlayView = null
+        removeDroppedIcon()
         super.onDestroy()
     }
 
     private fun showOverlay() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val sizeDp = prefs.getInt(KEY_PET_SIZE_DP, DEFAULT_SIZE_DP)
-        val sizePx = dp(sizeDp)
+        petSizePx = dp(sizeDp)
         voiceEnabled = prefs.getBoolean(KEY_VOICE_ENABLED, true)
-        if (voiceEnabled && voice == null) voice = PetVoice(this)
+        if (voice == null) voice = PetVoice(this)
 
         bubble = TextView(this).apply {
             text = "我来啦！"
@@ -171,7 +214,7 @@ class PetService : Service() {
                 setStroke(dp(1), Color.rgb(140, 185, 230))
             }
             alpha = 0f
-            maxWidth = dp(200)
+            maxWidth = dp(210)
         }
 
         emotion = TextView(this).apply {
@@ -185,9 +228,16 @@ class PetService : Service() {
         }
 
         petImage = ImageView(this).apply {
-            setImageResource(R.drawable.pet)
+            setImageResource(R.drawable.pet_wave)
             adjustViewBounds = true
             contentDescription = "小肥鱼桌宠"
+        }
+        state = State.WAVE
+
+        carriedIcon = ImageView(this).apply {
+            visibility = View.GONE
+            contentDescription = "被抱走的软件"
+            setOnClickListener { launchApp(carriedPackage) }
         }
 
         nameLabel = TextView(this).apply {
@@ -209,10 +259,18 @@ class PetService : Service() {
             }
         }
 
-        val petFrame = FrameLayout(this).apply {
+        val frame = FrameLayout(this).apply {
             addView(
                 petImage,
-                FrameLayout.LayoutParams(sizePx, (sizePx * 1.04f).toInt(), Gravity.CENTER)
+                FrameLayout.LayoutParams(petSizePx, (petSizePx * 1.07f).toInt(), Gravity.CENTER)
+            )
+            addView(
+                carriedIcon,
+                FrameLayout.LayoutParams(
+                    (petSizePx * 0.54f).toInt(),
+                    (petSizePx * 0.54f).toInt(),
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ).apply { topMargin = dp(1) }
             )
             addView(
                 emotion,
@@ -223,6 +281,7 @@ class PetService : Service() {
                 )
             )
         }
+        petFrame = frame
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -235,7 +294,7 @@ class PetService : Service() {
                 )
             )
             addView(
-                petFrame,
+                frame,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -270,9 +329,13 @@ class PetService : Service() {
         startBobbing()
         startSwaying()
         showEmotion("★", Color.rgb(240, 180, 60), 2_000)
-        showBubble("我来啦！点点我试试～", 3_200)
+        showBubble("主人好呀！小肥鱼来陪你啦～", 3_400, R.raw.voice_hello)
+        handler.postDelayed({
+            if (state == State.WAVE) setSprite(R.drawable.pet_idle, State.IDLE)
+        }, 2_600)
         handler.postDelayed(idleRunnable, 18_000)
         handler.postDelayed(blinkRunnable, 2_800)
+        handler.postDelayed(carryRunnable, Random.nextLong(60_000, 120_000))
     }
 
     private fun attachTouch(root: View, layoutParams: WindowManager.LayoutParams) {
@@ -287,7 +350,7 @@ class PetService : Service() {
 
         val longPressRunnable = Runnable {
             longPressHandled = true
-            showBubble("打开设置啦", 1_600, speak = false)
+            showBubble("打开设置啦", 1_600)
             startActivity(
                 Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -311,8 +374,11 @@ class PetService : Service() {
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
                     if (abs(dx) > dp(8) || abs(dy) > dp(8)) {
-                        moved = true
-                        handler.removeCallbacks(longPressRunnable)
+                        if (!moved) {
+                            moved = true
+                            handler.removeCallbacks(longPressRunnable)
+                            if (carrying || walking) cancelMovement()
+                        }
                     }
                     if (moved) {
                         layoutParams.x = clampX(startX + dx.toInt())
@@ -326,7 +392,7 @@ class PetService : Service() {
                     val now = System.currentTimeMillis()
                     if (!moved && !longPressHandled && now - downAt < 350) {
                         if (now - lastTapAt < 380) {
-                            onDoubleTap()
+                            dance()
                             lastTapAt = 0L
                         } else {
                             onTap()
@@ -335,6 +401,7 @@ class PetService : Service() {
                     } else if (moved) {
                         lastInteractionAt = now
                         wakeUp()
+                        setSprite(R.drawable.pet_wave, State.WAVE, 1_800)
                         showBubble("这里也不错～", 1_800)
                     }
                     true
@@ -345,75 +412,92 @@ class PetService : Service() {
     }
 
     private fun onTap() {
+        if (carrying) return
         val now = System.currentTimeMillis()
         lastInteractionAt = now
+        danceToken++
         val wasSleeping = sleeping
         wakeUp()
         recentPokes = if (now - lastPokeAt < 2_500) recentPokes + 1 else 1
         lastPokeAt = now
-
-        petImage?.let { image ->
-            image.animate().cancel()
-            image.animate()
-                .scaleX(1.12f)
-                .scaleY(0.88f)
-                .setDuration(110)
-                .withEndAction {
-                    image.animate()
-                        .scaleX(0.96f)
-                        .scaleY(1.06f)
-                        .setDuration(130)
-                        .withEndAction {
-                            image.animate().scaleX(1f).scaleY(1f).setDuration(160).start()
-                        }
-                        .start()
-                }
-                .start()
-        }
+        bounce()
 
         when {
             wasSleeping -> {
+                setSprite(R.drawable.pet_surprised, State.SURPRISED, 1_800)
                 showEmotion("！", Color.rgb(240, 160, 40), 1_800)
-                showBubble("唔…被叫醒啦", 2_400)
+                showBubble("哇！吓我一跳！", 2_400, R.raw.voice_surprised)
             }
             recentPokes >= 5 -> {
                 recentPokes = 0
+                setSprite(R.drawable.pet_angry, State.ANGRY, 2_400)
                 showEmotion("💢", Color.rgb(230, 90, 90), 2_200)
                 shakePet()
-                showBubble("别一直戳我啦，头晕晕的！", 2_600)
+                showBubble("哼，别一直戳我啦！", 2_600, R.raw.voice_angry)
             }
             recentPokes == 3 -> {
+                setSprite(R.drawable.pet_surprised, State.SURPRISED, 1_800)
                 showEmotion("？", Color.rgb(240, 160, 40), 1_800)
-                showBubble("怎么啦怎么啦？", 2_200)
+                showBubble("哇！吓我一跳！", 2_200, R.raw.voice_surprised)
             }
             else -> {
+                setSprite(R.drawable.pet_happy, State.HAPPY, 1_900)
                 showEmotion(listOf("★", "♥", "★ ♥").random(), Color.rgb(240, 120, 160), 1_800)
-                showBubble(phrases.random(), 2_600)
+                val (line, clip) = tapLines.random()
+                showBubble(line, 2_800, clip)
             }
         }
     }
 
-    private fun onDoubleTap() {
+    private fun dance() {
+        if (carrying) return
         lastInteractionAt = System.currentTimeMillis()
         wakeUp()
-        petImage?.let { image ->
-            ObjectAnimator.ofFloat(image, View.ROTATION, image.rotation, image.rotation + 360f).apply {
-                duration = 650
-                interpolator = AccelerateDecelerateInterpolator()
-                start()
-            }
+        val token = ++danceToken
+        showEmotion("★ ♥ ★", Color.rgb(240, 120, 160), 3_200)
+        showBubble("一起来跳舞吧！", 3_200, R.raw.voice_dance)
+        val frames = listOf(
+            R.drawable.pet_happy,
+            R.drawable.pet_wave,
+            R.drawable.pet_blink,
+            R.drawable.pet_happy,
+            R.drawable.pet_wave,
+            R.drawable.pet_idle
+        )
+        frames.forEachIndexed { i, res ->
+            handler.postDelayed({
+                if (token != danceToken || carrying || sleeping) return@postDelayed
+                setSprite(res, State.DANCE)
+                petImage?.animate()?.cancel()
+                petImage?.animate()
+                    ?.rotation(if (i % 2 == 0) -8f else 8f)
+                    ?.translationY(-dp(14).toFloat())
+                    ?.setDuration(220)
+                    ?.withEndAction {
+                        petImage?.animate()?.rotation(0f)?.translationY(0f)?.setDuration(220)?.start()
+                    }
+                    ?.start()
+                if (i == frames.lastIndex) {
+                    handler.postDelayed({
+                        if (token == danceToken && state == State.DANCE) {
+                            setSprite(R.drawable.pet_idle, State.IDLE)
+                        }
+                    }, 500)
+                }
+            }, i * 480L)
         }
-        showEmotion("★ ♥ ★", Color.rgb(240, 120, 160), 2_400)
-        showBubble("转圈圈！晕乎乎的～", 2_600)
     }
 
-    private fun blink() {
+    private fun bounce() {
         val image = petImage ?: return
-        image.animate().scaleY(0.94f).setDuration(80)
+        image.animate().cancel()
+        image.animate().scaleX(1.10f).scaleY(0.90f).setDuration(110)
             .withEndAction {
-                image.animate().scaleY(1f).setDuration(120).start()
-            }
-            .start()
+                image.animate().scaleX(0.97f).scaleY(1.05f).setDuration(130)
+                    .withEndAction {
+                        image.animate().scaleX(1f).scaleY(1f).setDuration(160).start()
+                    }.start()
+            }.start()
     }
 
     private fun shakePet() {
@@ -423,10 +507,8 @@ class PetService : Service() {
                 image.animate().rotation(7f).setDuration(90)
                     .withEndAction {
                         image.animate().rotation(0f).setDuration(90).start()
-                    }
-                    .start()
-            }
-            .start()
+                    }.start()
+            }.start()
     }
 
     private fun startBobbing() {
@@ -451,56 +533,237 @@ class PetService : Service() {
     }
 
     private fun walkALittle() {
+        val layoutParams = params ?: return
+        if (walking || carrying || sleeping) return
+        val direction = if (Random.nextBoolean()) 1 else -1
+        val toX = clampX(layoutParams.x + dp(Random.nextInt(50, 110)) * direction)
+        movePetTo(toX, 1_700, carry = false) {
+            setSprite(R.drawable.pet_idle, State.IDLE)
+        }
+    }
+
+    /** Walks the pet horizontally with step bobbing and direction flip. */
+    private fun movePetTo(toX: Int, durationMs: Long, carry: Boolean, onDone: () -> Unit) {
         val root = overlayView ?: return
         val layoutParams = params ?: return
         val image = petImage ?: return
-        if (walking || sleeping) return
         walking = true
-
-        val direction = if (Random.nextBoolean()) 1 else -1
-        val distance = dp(Random.nextInt(45, 95)) * direction
+        setSprite(
+            if (carry) R.drawable.pet_carry else R.drawable.pet_walk,
+            if (carry) State.CARRY else State.WALK
+        )
         val fromX = layoutParams.x
-        val toX = clampX(fromX + distance)
         image.scaleX = if (toX >= fromX) 1f else -1f
-
-        val animator = ValueAnimator.ofInt(fromX, toX).apply {
-            duration = 1_400
+        bobAnimator?.pause()
+        swayAnimator?.pause()
+        val steps = (durationMs / 320).coerceAtLeast(2)
+        moveAnimator?.cancel()
+        moveAnimator = ValueAnimator.ofInt(fromX, toX).apply {
+            duration = durationMs
             interpolator = AccelerateDecelerateInterpolator()
             addUpdateListener { animation ->
                 layoutParams.x = animation.animatedValue as Int
+                val fraction = animation.animatedFraction
+                image.translationY =
+                    (-abs(sin(fraction * Math.PI * steps)) * dp(8)).toFloat()
                 runCatching { windowManager.updateViewLayout(root, layoutParams) }
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     walking = false
                     image.scaleX = 1f
+                    image.translationY = 0f
+                    bobAnimator?.resume()
+                    swayAnimator?.resume()
+                    onDone()
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    walking = false
+                    image.scaleX = 1f
+                    image.translationY = 0f
+                    bobAnimator?.resume()
+                    swayAnimator?.resume()
                 }
             })
+            start()
         }
-        animator.start()
+    }
+
+    private fun cancelMovement() {
+        moveAnimator?.cancel()
+        moveAnimator = null
+        walking = false
+        if (carrying) {
+            carrying = false
+            carriedIcon?.visibility = View.GONE
+            carriedPackage = null
+            setSprite(R.drawable.pet_surprised, State.SURPRISED, 1_600)
+            showBubble("哎呀，先放下啦", 1_800)
+        } else if (!sleeping) {
+            setSprite(R.drawable.pet_idle, State.IDLE)
+        }
+    }
+
+    /**
+     * Simulation of carrying a desktop app away: an overlay cannot remove real
+     * launcher icons, so she picks a real installed app, holds its real icon
+     * overhead, walks across the screen, and puts it down. Tapping the icon
+     * launches that app.
+     */
+    private fun carryAwayApp() {
+        if (overlayView == null || carrying || walking || sleeping) return
+        val layoutParams = params ?: return
+        val app = pickRandomApp()
+        if (app == null) {
+            setSprite(R.drawable.pet_surprised, State.SURPRISED, 1_800)
+            showBubble("咦，没有找到可以抱的软件呢", 2_600)
+            return
+        }
+        val (pkg, label, icon) = app
+        carrying = true
+        carriedPackage = pkg
+        danceToken++
+        carriedIcon?.setImageDrawable(icon)
+        carriedIcon?.visibility = View.VISIBLE
+        showEmotion("★", Color.rgb(240, 180, 60), 2_400)
+        showBubble("嘿咻嘿咻，把「$label」抱走啦！", 3_600, R.raw.voice_carry)
+
+        val screenWidth = resources.displayMetrics.widthPixels
+        val targetX = if (layoutParams.x < screenWidth / 2) clampX(screenWidth) else 0
+        handler.postDelayed({
+            if (!carrying) return@postDelayed
+            movePetTo(targetX, 4_200, carry = true) {
+                if (carrying) putDownApp(label)
+            }
+        }, 700)
+    }
+
+    private fun putDownApp(label: String) {
+        carrying = false
+        val pkg = carriedPackage
+        carriedIcon?.visibility = View.GONE
+        carriedPackage = null
+        setSprite(R.drawable.pet_happy, State.HAPPY, 2_200)
+        showEmotion("♥", Color.rgb(240, 120, 160), 2_200)
+        showBubble("呼，轻轻放好啦！点图标就能打开「$label」哦", 3_600, R.raw.voice_putdown)
+        if (pkg != null) showDroppedIcon(pkg)
+    }
+
+    private fun pickRandomApp(): Triple<String, String, android.graphics.drawable.Drawable>? {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved: List<ResolveInfo> = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                pm.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(0L)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+        }.getOrDefault(emptyList())
+        val candidates = resolved
+            .map { it.activityInfo.packageName }
+            .distinct()
+            .filter { it != packageName }
+            .filter { pm.getLaunchIntentForPackage(it) != null }
+        if (candidates.isEmpty()) return null
+        val pkg = candidates.random()
+        return runCatching {
+            val info = pm.getApplicationInfo(pkg, 0)
+            val label = pm.getApplicationLabel(info).toString()
+            Triple(pkg, label, pm.getApplicationIcon(info))
+        }.getOrNull()
+    }
+
+    private fun showDroppedIcon(pkg: String) {
+        removeDroppedIcon()
+        val layoutParams = params ?: return
+        val icon = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull() ?: return
+        val size = dp(58)
+        val view = ImageView(this).apply {
+            setImageDrawable(icon)
+            contentDescription = "被小肥鱼放下的软件"
+            setOnClickListener {
+                launchApp(pkg)
+                removeDroppedIcon()
+            }
+        }
+        val dropParams = WindowManager.LayoutParams(
+            size,
+            size,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = clampX(layoutParams.x + dp(36))
+            y = clampY(layoutParams.y + dp(58))
+        }
+        droppedView = view
+        droppedPackage = pkg
+        runCatching { windowManager.addView(view, dropParams) }
+        handler.postDelayed({
+            if (droppedView === view) {
+                view.animate().alpha(0f).setDuration(600)
+                    .withEndAction { if (droppedView === view) removeDroppedIcon() }
+                    .start()
+            }
+        }, 9_000)
+    }
+
+    private fun removeDroppedIcon() {
+        droppedView?.let { runCatching { windowManager.removeView(it) } }
+        droppedView = null
+        droppedPackage = null
+    }
+
+    private fun launchApp(pkg: String?) {
+        if (pkg == null) return
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent == null) {
+            Toast.makeText(this, "这个软件打不开啦", Toast.LENGTH_SHORT).show()
+            return
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(intent) }
+            .onFailure { Toast.makeText(this, "这个软件打不开啦", Toast.LENGTH_SHORT).show() }
     }
 
     private fun fallAsleep() {
+        if (sleeping) return
+        if (carrying || walking) cancelMovement()
         sleeping = true
-        petImage?.animate()
-            ?.rotation(6f)
-            ?.scaleX(0.96f)
-            ?.scaleY(0.96f)
-            ?.setDuration(500)
-            ?.start()
+        danceToken++
+        setSprite(R.drawable.pet_sleepy, State.SLEEPY)
         showEmotion("Zzz", Color.rgb(120, 150, 200), 4_000)
-        showBubble("Zzz… 先眯一会儿", 4_000)
+        showBubble("好困呀，先眯一会儿～", 4_000, R.raw.voice_sleepy)
     }
 
     private fun wakeUp() {
         if (!sleeping) return
         sleeping = false
-        petImage?.animate()
-            ?.rotation(0f)
-            ?.scaleX(1f)
-            ?.scaleY(1f)
-            ?.setDuration(300)
-            ?.start()
+        setSprite(R.drawable.pet_idle, State.IDLE)
+    }
+
+    private fun setSprite(resId: Int, newState: State, revertAfterMs: Long = 0) {
+        revertRunnable?.let { handler.removeCallbacks(it) }
+        revertRunnable = null
+        state = newState
+        petImage?.setImageResource(resId)
+        if (revertAfterMs > 0) {
+            val runnable = Runnable {
+                if (state == newState && !sleeping && !carrying && !walking) {
+                    state = State.IDLE
+                    petImage?.setImageResource(R.drawable.pet_idle)
+                }
+            }
+            revertRunnable = runnable
+            handler.postDelayed(runnable, revertAfterMs)
+        }
     }
 
     private fun showEmotion(symbol: String, color: Int, durationMs: Long) {
@@ -522,7 +785,7 @@ class PetService : Service() {
         }, durationMs)
     }
 
-    private fun showBubble(message: String, durationMs: Long, speak: Boolean = true) {
+    private fun showBubble(message: String, durationMs: Long, voiceRes: Int? = null) {
         val view = bubble ?: return
         view.text = message
         view.animate().cancel()
@@ -532,20 +795,20 @@ class PetService : Service() {
                 view.animate().alpha(0f).setDuration(350).start()
             }
         }, durationMs)
-        if (speak && voiceEnabled) {
+        if (voiceRes != null && voiceEnabled) {
             if (voice == null) voice = PetVoice(this)
-            voice?.speak(message)
+            voice?.play(voiceRes)
         }
     }
 
     private fun clampX(x: Int): Int {
         val width = resources.displayMetrics.widthPixels
-        return x.coerceIn(0, (width - dp(90)).coerceAtLeast(0))
+        return x.coerceIn(0, (width - dp(150)).coerceAtLeast(0))
     }
 
     private fun clampY(y: Int): Int {
         val height = resources.displayMetrics.heightPixels
-        return y.coerceIn(0, (height - dp(170)).coerceAtLeast(0))
+        return y.coerceIn(0, (height - dp(200)).coerceAtLeast(0))
     }
 
     private fun createNotificationChannel() {
@@ -616,6 +879,7 @@ class PetService : Service() {
         const val ACTION_DANCE = "com.ylq.bluewhalepet.DANCE"
         const val ACTION_SLEEP = "com.ylq.bluewhalepet.SLEEP"
         const val ACTION_GREET = "com.ylq.bluewhalepet.GREET"
+        const val ACTION_CARRY = "com.ylq.bluewhalepet.CARRY"
         const val PREFS_NAME = "blue_whale_pet"
         const val KEY_PET_SIZE_DP = "pet_size_dp"
         const val KEY_VOICE_ENABLED = "voice_enabled"
