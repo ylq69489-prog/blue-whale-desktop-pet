@@ -16,6 +16,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -95,29 +96,74 @@ class MainActivity : Activity() {
             setPadding(0, dp(18), 0, dp(6))
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean(PetService.KEY_VOICE_ENABLED, checked).apply()
+                refreshPetSettings()
                 Toast.makeText(
                     this@MainActivity,
-                    if (checked) "可爱女声已开启，重新启动桌宠后生效" else "可爱女声已关闭，重新启动桌宠后生效",
+                    if (checked) "可爱女声已开启" else "可爱女声已关闭",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         }, LinearLayout.LayoutParams(-1, -2))
 
-        root.addView(Switch(this).apply {
-            text = "显示名字牌「一只小肥鱼OvO」"
+        val nameSwitch = Switch(this).apply {
+            text = "显示名字牌"
             textSize = 16f
             setTextColor(Color.rgb(35, 63, 105))
             isChecked = prefs.getBoolean(PetService.KEY_NAME_LABEL_ENABLED, true)
             setPadding(0, dp(6), 0, dp(6))
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean(PetService.KEY_NAME_LABEL_ENABLED, checked).apply()
-                Toast.makeText(
-                    this@MainActivity,
-                    "名字牌设置已保存，重新启动桌宠后生效",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }, LinearLayout.LayoutParams(-1, -2))
+        }
+        root.addView(nameSwitch, LinearLayout.LayoutParams(-1, -2))
+
+        val nameInput = EditText(this).apply {
+            hint = "给她起个名字"
+            setText(prefs.getString(PetService.KEY_PET_NAME, PetService.DEFAULT_PET_NAME))
+            setSelection(text.length)
+            textSize = 16f
+            setTextColor(Color.rgb(35, 63, 105))
+            setHintTextColor(Color.rgb(150, 170, 195))
+            background = roundedBackground(Color.WHITE, Color.rgb(170, 205, 240))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            maxLines = 1
+        }
+        root.addView(nameInput, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(4)
+            bottomMargin = dp(4)
+        })
+
+        root.addView(primaryButton("保存名字") {
+            val name = nameInput.text.toString().trim()
+            prefs.edit()
+                .putString(PetService.KEY_PET_NAME, name)
+                .putBoolean(PetService.KEY_NAME_LABEL_ENABLED, name.isNotEmpty())
+                .apply()
+            nameSwitch.isChecked = name.isNotEmpty()
+            refreshPetSettings()
+            Toast.makeText(
+                this,
+                if (name.isEmpty()) "名字已取消，名字牌不显示啦" else "名字改好啦：$name",
+                Toast.LENGTH_SHORT
+            ).show()
+        })
+        root.addView(secondaryButton("取消名字（不显示）") {
+            nameInput.setText("")
+            prefs.edit()
+                .putString(PetService.KEY_PET_NAME, "")
+                .putBoolean(PetService.KEY_NAME_LABEL_ENABLED, false)
+                .apply()
+            nameSwitch.isChecked = false
+            refreshPetSettings()
+            Toast.makeText(this, "名字牌已取消显示", Toast.LENGTH_SHORT).show()
+        })
+
+        nameSwitch.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(PetService.KEY_NAME_LABEL_ENABLED, checked).apply()
+            refreshPetSettings()
+            Toast.makeText(
+                this@MainActivity,
+                if (checked) "名字牌已显示" else "名字牌已隐藏",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
 
         sizeText = TextView(this).apply {
             textSize = 16f
@@ -150,7 +196,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(-1, -2))
 
         root.addView(TextView(this).apply {
-            text = "玩法：她有眨眼、开心、惊讶、生气、睡觉、挥手、走路等很多表情动作。拖动她可以换位置；点一下她会开心说话，戳太多次会生气；连点两下跳舞；长按打开设置。她还会自己抱走一个软件的图标跑到屏幕另一边放下，点那个图标就能打开对应软件。点「语音叫她」后可以说：小肥鱼、跳舞、睡觉、抢答、抱走软件。"
+            text = "玩法：她会持续眨眼呼吸，时不时伸懒腰、抱尾巴、比心、思考、鞠躬、害羞偷看，走路和跳舞都是逐帧动画。名字可以在上面修改或取消显示，保存后立刻生效。拖动她可以换位置；点一下她会开心说话，戳太多次会生气；连点两下跳舞；长按打开设置。她还会自己抱走一个软件的图标跑到屏幕另一边放下，点那个图标就能打开对应软件。点「语音叫她」后可以说：小肥鱼、跳舞、睡觉、抢答、抱走软件。"
             textSize = 15f
             setTextColor(Color.rgb(92, 116, 145))
             setLineSpacing(0f, 1.25f)
@@ -169,6 +215,20 @@ class MainActivity : Activity() {
         speechRecognizer?.destroy()
         speechRecognizer = null
         super.onDestroy()
+    }
+
+    /** Applies name/voice settings to the running overlay without restarting it. */
+    private fun refreshPetSettings() {
+        if (!PetService.isRunning) return
+        val intent = Intent(this, PetService::class.java)
+            .setAction(PetService.ACTION_REFRESH_SETTINGS)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        }
     }
 
     private fun updateStatus() {
