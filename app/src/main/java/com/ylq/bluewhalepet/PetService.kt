@@ -28,32 +28,40 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * v4: continuous frame-by-frame animation engine.
+ * v5: elastic animation + hide-and-seek at the screen edge.
  *
- * v3 swapped static poses occasionally and still felt stiff. Here a frame
- * loop (~140 ms awake, slower asleep) drives breathing/sway transforms,
- * blinking, idle micro-actions, walk/dance frame cycles, tap jump-land
- * sequences, drag lean and a small gravity settle, so she is rarely frozen.
+ * 老大 said v4 still felt stiff, so: faster frame loop (~50 ms), pose
+ * crossfades instead of hard cuts, a spring (overshoot squash & stretch)
+ * on every pose change, bigger multi-frequency idle motion with phase-lagged
+ * sway (body vs. tail/hair illusion), single/double/half blinks, bouncier
+ * walk/dance, micro-actions every 5-12 s, and a new peek behaviour: she runs
+ * to a screen edge, slides half off-screen and peeks out, then pops back.
+ * Dragging her to an edge and letting go also makes her peek; tapping the
+ * peeking half makes her jump out.
  */
 class PetService : Service() {
 
     private enum class Mode {
-        IDLE, MICRO, SEQUENCE, WALK, DANCE, CARRY_PICKUP, CARRY_WALK, DRAG, FALL, SLEEP
+        IDLE, MICRO, SEQUENCE, WALK, DANCE, CARRY_PICKUP, CARRY_WALK, DRAG, FALL, SLEEP, PEEK
     }
 
     private lateinit var windowManager: WindowManager
     private var overlayView: LinearLayout? = null
     private var petImage: ImageView? = null
+    private var petImageBack: ImageView? = null
     private var carriedIcon: ImageView? = null
     private var bubble: TextView? = null
     private var emotion: TextView? = null
@@ -92,6 +100,16 @@ class PetService : Service() {
     private var microUntil = 0L
     private var nextSleepSwapAt = 0L
     private var sleepPoseSit = false
+    private var blinkWindows: List<LongRange> = emptyList()
+    private var halfBlinkUntil = 0L
+    private var impulse = 0f          // spring squash/stretch amount
+    private var impulseVelocity = 0f
+    private var lastTickAt = 0L
+    private var peekSide = 0          // -1 left edge, +1 right edge, 0 none
+    private var peekUntil = 0L
+    private var peekHolding = false
+    private var peekReturnX = 0
+    private var peekToken = 0
     private var dragVelocityX = 0f
     private var dragVelocityY = 0f
     private var fallVelocity = 0f
@@ -118,7 +136,7 @@ class PetService : Service() {
         override fun run() {
             if (overlayView == null) return
             tick()
-            handler.postDelayed(this, if (sleeping) 650L else 140L)
+            handler.postDelayed(this, if (sleeping) 500L else 50L)
         }
     }
 
@@ -254,6 +272,10 @@ class PetService : Service() {
             setShadowLayer(4f, 0f, 2f, Color.argb(120, 255, 255, 255))
         }
 
+        petImageBack = ImageView(this).apply {
+            contentDescription = null
+            alpha = 0f
+        }
         petImage = ImageView(this).apply {
             contentDescription = "小肥鱼桌宠"
         }
@@ -278,6 +300,10 @@ class PetService : Service() {
         }
 
         val frame = FrameLayout(this).apply {
+            addView(
+                petImageBack,
+                FrameLayout.LayoutParams(petSizePx, (petSizePx * 600f / 560f).toInt(), Gravity.CENTER)
+            )
             addView(
                 petImage,
                 FrameLayout.LayoutParams(petSizePx, (petSizePx * 600f / 560f).toInt(), Gravity.CENTER)
@@ -348,7 +374,7 @@ class PetService : Service() {
         startedAt = System.currentTimeMillis()
         lastInteractionAt = startedAt
         nextBlinkAt = startedAt + 2_500
-        nextMicroAt = startedAt + Random.nextLong(8_000, 16_000)
+        nextMicroAt = startedAt + Random.nextLong(6_000, 12_000)
         setSprite(R.drawable.pet_wave)
         mode = Mode.SEQUENCE
         playSequence(
@@ -407,16 +433,57 @@ class PetService : Service() {
         }
     }
 
-    private fun setSprite(resId: Int) {
+    /**
+     * Pose change with a short crossfade (no hard cuts) and a spring impulse
+     * so she squashes then overshoots into the new pose. Blink/walk frames
+     * pass impulse=false because they have their own motion.
+     */
+    private fun setSprite(resId: Int, fadeMs: Long = 130L, impulseKick: Boolean = true) {
         if (resId == currentRes) return
+        val prevRes = currentRes
         currentRes = resId
+        val front = petImage ?: return
+        val back = petImageBack
+        if (back != null && prevRes != 0 && fadeMs > 0) {
+            val prevBitmap = bitmaps[prevRes]
+            if (prevBitmap != null && !prevBitmap.isRecycled) {
+                back.setImageBitmap(prevBitmap)
+            } else {
+                back.setImageResource(prevRes)
+            }
+            back.alpha = 1f
+            front.animate().cancel()
+            front.alpha = 0f
+            front.animate().alpha(1f).setDuration(fadeMs)
+                .withEndAction { back.alpha = 0f }
+                .start()
+        } else {
+            front.alpha = 1f
+            back?.alpha = 0f
+        }
         val bitmap = bitmaps[resId]
         if (bitmap != null && !bitmap.isRecycled) {
-            petImage?.setImageBitmap(bitmap)
+            front.setImageBitmap(bitmap)
         } else {
-            petImage?.setImageResource(resId)
+            front.setImageResource(resId)
         }
+        if (impulseKick) impulseVelocity += 1.15f
     }
+
+    /** Single, double or half blink, scheduled like a real character. */
+    private fun scheduleBlink(now: Long) {
+        blinkWindows = when (Random.nextFloat()) {
+            in 0f..0.55f -> listOf(now..now + 150)                       // single
+            in 0.55f..0.82f -> listOf(now..now + 140, now + 270..now + 410) // double
+            else -> {                                                     // half
+                halfBlinkUntil = now + 110
+                listOf(now..now + 90)
+            }
+        }
+        nextBlinkAt = now + Random.nextLong(1_800, 4_000)
+    }
+
+    private fun isBlinking(now: Long): Boolean = blinkWindows.any { now in it }
 
     // ------------------------------------------------------------- frame loop
 
@@ -424,60 +491,81 @@ class PetService : Service() {
         val image = petImage ?: return
         val now = System.currentTimeMillis()
         val t = (now - startedAt) / 1000.0
+        val dt = if (lastTickAt == 0L) 0.05f
+            else ((now - lastTickAt) / 1000f).coerceIn(0.01f, 0.12f)
+        lastTickAt = now
 
         when (mode) {
             Mode.IDLE -> {
+                if (now >= nextBlinkAt) scheduleBlink(now)
                 setSprite(
-                    if (now < blinkUntil) R.drawable.pet_blink else R.drawable.pet_idle
+                    if (isBlinking(now)) R.drawable.pet_blink else R.drawable.pet_idle,
+                    fadeMs = 60L, impulseKick = false
                 )
-                if (now >= nextBlinkAt) {
-                    blinkUntil = now + 170
-                    nextBlinkAt = now + Random.nextLong(2_200, 4_200)
-                }
-                // Breathing + gentle sway so she never looks frozen.
-                image.scaleX = flip * (1f + 0.012f * sin(t * 2.4).toFloat())
-                image.scaleY = 1f + 0.02f * sin(t * 2.4).toFloat()
-                image.translationY = (-dp(4) * (0.5 + 0.5 * sin(t * 2.4))).toFloat()
-                image.translationX = (dp(3) * sin(t * 1.1)).toFloat()
-                image.rotation = (1.6 * sin(t * 1.1)).toFloat()
+                // Layered breathing: slow breath + faster secondary wobble,
+                // sway and tilt phase-lagged so tail/hair seem to follow.
+                val breath = sin(t * 2.6) + 0.35 * sin(t * 5.3 + 1.3)
+                val halfSquash = if (now < halfBlinkUntil) 0.05f else 0f
+                image.scaleY = (1f + 0.030f * breath).toFloat() - halfSquash
+                image.scaleX = flip * (1f - 0.017f * breath +
+                    0.009f * sin(t * 1.7)).toFloat()
+                image.translationY = (-dp(7) * (0.5 + 0.5 * sin(t * 2.6 - 0.6)) -
+                    dp(2) * sin(t * 5.3)).toFloat()
+                image.translationX = (dp(6) * sin(t * 1.15) +
+                    dp(2) * sin(t * 2.9 + 2.0)).toFloat()
+                image.rotation = (3.4 * sin(t * 1.15 - 0.9) +
+                    1.2 * sin(t * 3.7)).toFloat()
                 if (now >= nextMicroAt) startMicroAction()
             }
             Mode.MICRO -> {
-                image.scaleX = flip
-                image.scaleY = 1f + 0.015f * sin(t * 3.0).toFloat()
-                image.translationY = (-dp(3) * (0.5 + 0.5 * sin(t * 3.0))).toFloat()
-                image.rotation = (2.0 * sin(t * 2.2)).toFloat()
+                val hop = currentRes == R.drawable.pet_jump ||
+                    currentRes == R.drawable.pet_happy
+                val bounceAmp = if (hop) dp(14) else dp(5)
+                val bounceFreq = if (hop) 9.0 else 3.4
+                image.translationY = (-abs(sin(t * bounceFreq)) * bounceAmp).toFloat()
+                image.scaleY = 1f - 0.04f * abs(cos(t * bounceFreq)).toFloat() +
+                    0.015f * sin(t * 3.0).toFloat()
+                image.scaleX = flip * (1f + 0.025f * abs(cos(t * bounceFreq)).toFloat())
+                image.translationX = (dp(3) * sin(t * 2.2 - 0.7)).toFloat()
+                image.rotation = (3.2 * sin(t * 2.2 - 0.9) +
+                    1.0 * sin(t * 5.1)).toFloat()
                 if (now >= microUntil) endMicroAction()
             }
             Mode.SEQUENCE, Mode.DANCE -> {
                 advanceSequence(now)
                 val bounce = if (mode == Mode.DANCE) {
-                    -abs(sin(t * 9.0)) * dp(12)
+                    -abs(sin(t * 9.0)) * dp(16)
                 } else {
-                    -abs(sin(t * 7.0)) * dp(6)
+                    -abs(sin(t * 7.0)) * dp(9)
                 }
                 image.translationY = bounce.toFloat()
+                val freq = if (mode == Mode.DANCE) 9.0 else 7.0
                 image.rotation = if (mode == Mode.DANCE) {
-                    (7.0 * sin(t * 9.0)).toFloat()
+                    (9.0 * sin(t * 9.0 - 0.5)).toFloat()
                 } else {
-                    (3.0 * sin(t * 7.0)).toFloat()
+                    (4.5 * sin(t * 7.0 - 0.5)).toFloat()
                 }
-                image.scaleX = flip
-                image.scaleY = 1f
+                val squash = abs(cos(t * freq)).toFloat()
+                image.scaleY = 1f - 0.055f * squash
+                image.scaleX = flip * (1f + 0.04f * squash)
+                image.translationX = (dp(3) * sin(t * freq * 0.5)).toFloat()
             }
             Mode.WALK, Mode.CARRY_WALK -> {
-                if (now - lastFrameAt >= 150) {
+                if (now - lastFrameAt >= 130) {
                     lastFrameAt = now
                     frameIndex = (frameIndex + 1) % walkFrames.size
-                    setSprite(walkFrames[frameIndex])
+                    setSprite(walkFrames[frameIndex], fadeMs = 70L, impulseKick = false)
                 }
-                val bob = -abs(sin(t * 10.5)) * dp(7)
+                val bob = -abs(sin(t * 10.5)) * dp(11)
                 image.translationY = bob.toFloat()
-                image.rotation = (2.5 * sin(t * 10.5)).toFloat()
-                image.scaleX = flip
-                image.scaleY = 1f
+                image.rotation = (5.0 * sin(t * 10.5 - 0.6)).toFloat()
+                val stepSquash = abs(cos(t * 10.5)).toFloat()
+                image.scaleY = 1f - 0.045f * stepSquash
+                image.scaleX = flip * (1f + 0.03f * stepSquash)
+                image.translationX = 0f
                 if (mode == Mode.CARRY_WALK) {
-                    carriedIcon?.translationY = (bob * 0.7).toFloat()
+                    carriedIcon?.translationY = (bob * 0.75).toFloat()
+                    carriedIcon?.rotation = (4.0 * sin(t * 10.5 - 1.1)).toFloat()
                 }
             }
             Mode.CARRY_PICKUP -> {
@@ -524,6 +612,47 @@ class PetService : Service() {
                 image.translationY = (-dp(2) * (0.5 + 0.5 * sin(t * 1.2))).toFloat()
                 image.rotation = (1.2 * sin(t * 0.9)).toFloat()
             }
+            Mode.PEEK -> {
+                // Half hidden at the edge: lean in, bob, blink shyly.
+                if (peekHolding) {
+                    if (now >= nextBlinkAt) scheduleBlink(now)
+                    setSprite(
+                        if (isBlinking(now)) R.drawable.pet_blink else R.drawable.pet_shy,
+                        fadeMs = 60L, impulseKick = false
+                    )
+                    val breath = sin(t * 2.8)
+                    image.scaleY = (1f + 0.025f * breath).toFloat()
+                    image.scaleX = flip * (1f - 0.014f * breath).toFloat()
+                    image.translationY = (-dp(5) * (0.5 + 0.5 * sin(t * 2.8 - 0.6))).toFloat()
+                    image.translationX = (dp(3) * sin(t * 1.6) * -peekSide).toFloat()
+                    image.rotation = (peekSide * -5.0 + 2.4 * sin(t * 1.6 - 0.8)).toFloat()
+                    if (now >= peekUntil) exitPeek(popOut = Random.nextFloat() < 0.6f)
+                } else {
+                    // Running / sliding toward the edge.
+                    image.translationY = (-abs(sin(t * 10.5)) * dp(9)).toFloat()
+                    image.rotation = (4.0 * sin(t * 10.5 - 0.6)).toFloat()
+                    image.scaleY = 1f - 0.04f * abs(cos(t * 10.5)).toFloat()
+                    image.scaleX = flip * (1f + 0.03f * abs(cos(t * 10.5)).toFloat())
+                }
+            }
+        }
+
+        // Spring overshoot layered over every mode (pose-change squash).
+        val springAccel = -170f * impulse - 13f * impulseVelocity
+        impulseVelocity += springAccel * dt
+        impulse = (impulse + impulseVelocity * dt).coerceIn(-0.14f, 0.14f)
+        if (abs(impulse) > 0.001f || abs(impulseVelocity) > 0.01f) {
+            image.scaleY *= 1f + impulse
+            image.scaleX *= 1f - impulse * 0.65f
+            image.translationY -= impulse * dp(7)
+        }
+        // Keep the crossfade layer glued to the front layer.
+        petImageBack?.let { back ->
+            back.scaleX = image.scaleX
+            back.scaleY = image.scaleY
+            back.translationX = image.translationX
+            back.translationY = image.translationY
+            back.rotation = image.rotation
         }
     }
 
@@ -552,7 +681,7 @@ class PetService : Service() {
             sequenceDone = null
             mode = Mode.IDLE
             flip = 1f
-            nextMicroAt = now + Random.nextLong(8_000, 18_000)
+            nextMicroAt = now + Random.nextLong(5_000, 12_000)
             setSprite(R.drawable.pet_idle)
             done?.invoke()
         } else {
@@ -576,11 +705,16 @@ class PetService : Service() {
             (layoutParams.x < dp(24) || layoutParams.x > screenWidth - dp(190))
         val now = System.currentTimeMillis()
 
+        // Sometimes hide at the screen edge and peek out (老大's request).
+        if (Random.nextFloat() < 0.20f) {
+            startPeek(if (Random.nextBoolean()) -1 else 1)
+            return
+        }
         // Occasionally take a little walk instead of a pose.
-        if (!nearEdge && Random.nextFloat() < 0.22f) {
+        if (!nearEdge && Random.nextFloat() < 0.28f) {
             showBubble(listOf("散步散步～", "去那边看看", "哼哼小曲～").random(), 2_400)
             walkALittle()
-            nextMicroAt = now + Random.nextLong(10_000, 20_000)
+            nextMicroAt = now + Random.nextLong(7_000, 14_000)
             return
         }
 
@@ -597,7 +731,10 @@ class PetService : Service() {
             Micro(R.drawable.pet_shy, 2_200, "偷偷看你一眼", null, "♥"),
             Micro(R.drawable.pet_wave, 1_600, "主人，记得喝水哦～", R.raw.voice_water, "★"),
             Micro(R.drawable.pet_surprised, 1_500, "哇！吓我一跳！", R.raw.voice_surprised, "！"),
-            Micro(R.drawable.pet_blink, 1_200, "嘿嘿～", null, "★")
+            Micro(R.drawable.pet_blink, 1_200, "嘿嘿～", null, "★"),
+            Micro(R.drawable.pet_happy, 1_800, "今天心情超好！", R.raw.voice_happy, "★"),
+            Micro(R.drawable.pet_jump, 1_100, "蹦一下！", null, "★"),
+            Micro(R.drawable.pet_happy, 2_400, "哼哼～小曲时间", null, "♪")
         )
         if (nearEdge) {
             // Peek shyly from the screen edge more often.
@@ -617,7 +754,148 @@ class PetService : Service() {
         mode = Mode.IDLE
         flip = 1f
         setSprite(R.drawable.pet_idle)
-        nextMicroAt = System.currentTimeMillis() + Random.nextLong(8_000, 20_000)
+        nextMicroAt = System.currentTimeMillis() + Random.nextLong(5_000, 12_000)
+    }
+
+    // ------------------------------------------------------- hide at the edge
+
+    private fun edgeInsideX(side: Int): Int =
+        if (side < 0) 0 else clampX(resources.displayMetrics.widthPixels)
+
+    /** X where only about half of her shows past the screen edge. */
+    private fun peekHiddenX(side: Int): Int {
+        val rootWidth = overlayView?.width?.takeIf { it > 0 } ?: dp(170)
+        val screenWidth = resources.displayMetrics.widthPixels
+        return if (side < 0) {
+            -rootWidth / 2 + (petSizePx * 0.12f).toInt()
+        } else {
+            screenWidth - rootWidth / 2 - (petSizePx * 0.12f).toInt()
+        }
+    }
+
+    private fun animateX(toX: Int, durationMs: Long, overshoot: Float, onDone: () -> Unit) {
+        val root = overlayView ?: return
+        val layoutParams = params ?: return
+        val fromX = layoutParams.x
+        moveAnimator?.cancel()
+        moveAnimator = ValueAnimator.ofInt(fromX, toX).apply {
+            duration = durationMs
+            interpolator = if (overshoot > 0f) OvershootInterpolator(overshoot)
+                else DecelerateInterpolator()
+            addUpdateListener { animation ->
+                layoutParams.x = animation.animatedValue as Int
+                runCatching { windowManager.updateViewLayout(root, layoutParams) }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) = onDone()
+            })
+            start()
+        }
+    }
+
+    /**
+     * Run to a screen edge, slide half off-screen and peek out for a few
+     * seconds. With alreadyAtEdge (dragged there) she slides straight out.
+     */
+    private fun startPeek(side: Int, alreadyAtEdge: Boolean = false) {
+        val layoutParams = params ?: return
+        if (carrying || sleeping || peekSide != 0) return
+        cancelSequence()
+        val token = ++peekToken
+        peekSide = side
+        peekHolding = false
+        peekReturnX = layoutParams.x
+        mode = Mode.PEEK
+        flip = if (side < 0) -1f else 1f
+        setSprite(R.drawable.pet_run)
+        if (Random.nextFloat() < 0.6f) {
+            showBubble(listOf("躲猫猫～", "你找不到我哦", "藏起来啦").random(), 2_200)
+        }
+        val slideOut = {
+            if (token == peekToken && peekSide == side && mode == Mode.PEEK) {
+                setSprite(R.drawable.pet_shy)
+                animateX(peekHiddenX(side), 650, overshoot = 0.7f) {
+                    if (token == peekToken && peekSide == side && mode == Mode.PEEK) {
+                        peekHolding = true
+                        peekUntil = System.currentTimeMillis() +
+                            Random.nextLong(3_500, 6_500)
+                        nextBlinkAt = System.currentTimeMillis() + 900
+                        nameLabel?.visibility = View.GONE
+                        showEmotion("♥", Color.rgb(240, 140, 170), 1_600)
+                    }
+                }
+            }
+        }
+        if (alreadyAtEdge) {
+            slideOut()
+        } else {
+            val insideX = edgeInsideX(side)
+            val distance = abs(insideX - layoutParams.x)
+            val duration = (distance * 1.1f).toLong().coerceIn(700, 2_400)
+            animateX(insideX, duration, overshoot = 0f) { slideOut() }
+        }
+    }
+
+    /** Pop back inside: jump out if tapped, or stroll back on her own. */
+    private fun exitPeek(popOut: Boolean) {
+        val side = peekSide
+        if (side == 0) return
+        val token = ++peekToken
+        peekSide = 0
+        peekHolding = false
+        applySettings() // restore name label
+        flip = 1f
+        mode = Mode.PEEK // keep peek transforms while sliding in
+        setSprite(if (popOut) R.drawable.pet_jump else R.drawable.pet_run)
+        animateX(edgeInsideX(side), 520, overshoot = 1.1f) {
+            if (token != peekToken) return@animateX
+            if (popOut) {
+                playSequence(
+                    listOf(
+                        R.drawable.pet_jump to 300L,
+                        R.drawable.pet_land to 300L,
+                        R.drawable.pet_heart to 750L,
+                        R.drawable.pet_wave to 650L
+                    )
+                )
+                showEmotion("★ ♥", Color.rgb(240, 120, 160), 2_000)
+                showBubble("被你发现啦！", 2_400, R.raw.voice_happy)
+            } else {
+                val backX = clampX(peekReturnX)
+                mode = Mode.WALK
+                frameIndex = 0
+                lastFrameAt = 0L
+                flip = if (backX >= edgeInsideX(side)) 1f else -1f
+                setSprite(walkFrames[0], fadeMs = 70L, impulseKick = false)
+                animateX(backX, 1_600, overshoot = 0.4f) {
+                    if (token == peekToken) {
+                        flip = 1f
+                        if (mode == Mode.WALK) mode = Mode.IDLE
+                        nextMicroAt = System.currentTimeMillis() +
+                            Random.nextLong(5_000, 12_000)
+                        setSprite(R.drawable.pet_idle)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Abort peeking and snap back inside (drag, dance, carry, sleep). */
+    private fun cancelPeek() {
+        if (peekSide == 0) return
+        peekToken++
+        val side = peekSide
+        peekSide = 0
+        peekHolding = false
+        moveAnimator?.cancel()
+        params?.let { layoutParams ->
+            layoutParams.x = edgeInsideX(side)
+            overlayView?.let { root ->
+                runCatching { windowManager.updateViewLayout(root, layoutParams) }
+            }
+        }
+        flip = 1f
+        applySettings()
     }
 
     // ------------------------------------------------------------------ touch
@@ -669,6 +947,7 @@ class PetService : Service() {
                         if (!moved) {
                             moved = true
                             handler.removeCallbacks(longPressRunnable)
+                            if (peekSide != 0) cancelPeek()
                             if (carrying || walking) cancelMovement()
                             cancelSequence()
                             mode = Mode.DRAG
@@ -710,7 +989,19 @@ class PetService : Service() {
                         lastInteractionAt = now
                         val wasSleeping = sleeping
                         wakeUp(stretch = false)
-                        if (dragVelocityY > 900f) {
+                        val screenWidth = resources.displayMetrics.widthPixels
+                        if (!wasSleeping && dragVelocityY <= 900f &&
+                            layoutParams.x <= dp(20)
+                        ) {
+                            // Dropped at the left edge: hide and peek out.
+                            flip = 1f
+                            startPeek(-1, alreadyAtEdge = true)
+                        } else if (!wasSleeping && dragVelocityY <= 900f &&
+                            layoutParams.x >= screenWidth - dp(175)
+                        ) {
+                            flip = 1f
+                            startPeek(1, alreadyAtEdge = true)
+                        } else if (dragVelocityY > 900f) {
                             // Flung downward: small gravity fall, then land.
                             mode = Mode.FALL
                             setSprite(R.drawable.pet_run)
@@ -731,7 +1022,7 @@ class PetService : Service() {
                                 1_900
                             )
                         }
-                        flip = 1f
+                        if (peekSide == 0) flip = 1f
                     }
                     true
                 }
@@ -754,6 +1045,11 @@ class PetService : Service() {
     }
 
     private fun onTap() {
+        if (mode == Mode.PEEK && peekHolding) {
+            lastInteractionAt = System.currentTimeMillis()
+            exitPeek(popOut = true)
+            return
+        }
         if (carrying || walking) return
         val now = System.currentTimeMillis()
         lastInteractionAt = now
@@ -816,6 +1112,7 @@ class PetService : Service() {
 
     private fun dance() {
         if (carrying || walking) return
+        cancelPeek()
         lastInteractionAt = System.currentTimeMillis()
         wakeUp(stretch = false)
         showEmotion("★ ♥ ★", Color.rgb(240, 120, 160), 4_200)
@@ -838,7 +1135,7 @@ class PetService : Service() {
         if (walking || carrying || sleeping) return
         val direction = if (Random.nextBoolean()) 1 else -1
         val toX = clampX(layoutParams.x + dp(Random.nextInt(60, 130)) * direction)
-        movePetTo(toX, 1_900, carry = false) {
+        movePetTo(toX, 1_600, carry = false) {
             playSequence(
                 listOf(
                     R.drawable.pet_land to 300L,
@@ -863,7 +1160,9 @@ class PetService : Service() {
         moveAnimator?.cancel()
         moveAnimator = ValueAnimator.ofInt(fromX, toX).apply {
             duration = durationMs
-            interpolator = AccelerateDecelerateInterpolator()
+            // A little overshoot when strolling; steady when carrying an app.
+            interpolator = if (carry) AccelerateDecelerateInterpolator()
+                else OvershootInterpolator(0.55f)
             addUpdateListener { animation ->
                 layoutParams.x = animation.animatedValue as Int
                 runCatching { windowManager.updateViewLayout(root, layoutParams) }
@@ -888,6 +1187,7 @@ class PetService : Service() {
     }
 
     private fun cancelMovement() {
+        cancelPeek()
         moveAnimator?.cancel()
         moveAnimator = null
         walking = false
@@ -915,6 +1215,7 @@ class PetService : Service() {
      */
     private fun carryAwayApp() {
         if (overlayView == null || carrying || walking || sleeping) return
+        cancelPeek()
         val layoutParams = params ?: return
         val app = pickRandomApp()
         if (app == null) {
@@ -1054,6 +1355,7 @@ class PetService : Service() {
 
     private fun fallAsleep() {
         if (sleeping) return
+        cancelPeek()
         if (carrying || walking) cancelMovement()
         cancelSequence()
         sleeping = true
@@ -1081,7 +1383,7 @@ class PetService : Service() {
         } else {
             setSprite(R.drawable.pet_idle)
         }
-        nextMicroAt = System.currentTimeMillis() + Random.nextLong(8_000, 16_000)
+        nextMicroAt = System.currentTimeMillis() + Random.nextLong(5_000, 12_000)
     }
 
     // ------------------------------------------------------------------- misc
